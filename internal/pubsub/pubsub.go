@@ -44,11 +44,19 @@ type QueueConfig struct {
 }
 
 func (t QueueType) Config() QueueConfig {
+	config := QueueConfig{
+		Args: map[string]any{
+			"x-dead-letter-exchange": "peril_dlx",
+		},
+	}
 	if t == QueueTypeTransient {
-		return QueueConfig{AutoDelete: true, Exclusive: true}
+		config.AutoDelete = true
+		config.Exclusive = true
+	} else {
+		config.Durable = true
 	}
 
-	return QueueConfig{Durable: true}
+	return config
 }
 
 func DeclareAndBind(ch *amqp.Channel, name, exchange, key string, t QueueType) (amqp.Queue, error) {
@@ -66,15 +74,26 @@ func DeclareAndBind(ch *amqp.Channel, name, exchange, key string, t QueueType) (
 	return q, nil
 }
 
+type AckType int
+
+const (
+	Ack AckType = iota
+	NackRequeue
+	NackDiscard
+)
+
 // I don't like the fact it also declares a queue and binds it to an exchange
 // why the hell are we acception *amqp.Connection instead of *amqp.Channel ..
+// because, each call creates its own goroutine and we want to have one connection per process and
+// one channel per goroutine. I.e. we don't want it to be the responsibility of the caller to create
+// a new channel every time and pass it which is error-prone
 func SubscribeJSON[T any](
 	conn *amqp.Connection,
 	name string,
 	exchange string,
 	key string,
 	t QueueType,
-	handler func(T),
+	handler func(T) AckType,
 ) error {
 	ch, err := conn.Channel()
 	if err != nil {
@@ -115,11 +134,33 @@ func SubscribeJSON[T any](
 				continue
 			}
 
-			handler(payload)
+			ackType := handler(payload)
+			switch ackType {
+			case Ack:
+				if err := delivery.Ack(false); err != nil {
+					slog.Error("failed to ack message", "queue", name, "err", err)
+					break
+				}
 
-			if err := delivery.Ack(false); err != nil {
-				slog.Error("failed to ack message", "queue", name, "err", err)
+				slog.Debug("ack message", "queue", name)
+			case NackRequeue:
+				if err := delivery.Nack(false, true); err != nil {
+					slog.Error("failed to nack message", "queue", name, "requeue", true, "err", err)
+					break
+				}
+
+				slog.Debug("nack message", "queue", name, "requeue", true)
+			case NackDiscard:
+				if err := delivery.Nack(false, false); err != nil {
+					slog.Error("failed to nack message", "queue", name, "requeue", false)
+					break
+				}
+
+				slog.Debug("nack message", "queue", name, "requeue", false)
+			default:
+				slog.Error("urecognized ack type", "ack_type", ackType)
 			}
+
 		}
 
 		slog.Info("consumer stopped", "queue", name)

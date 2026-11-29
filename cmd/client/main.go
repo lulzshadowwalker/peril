@@ -91,6 +91,17 @@ func main() {
 		panic(err)
 	}
 
+	if err := pubsub.SubscribeJSON(
+		conn,
+		"war",
+		routing.ExchangePerilTopic,
+		fmt.Sprintf("%s.%s", routing.WarRecognitionsPrefix, username),
+		pubsub.QueueTypeDurable,
+		handlerWar(state),
+	); err != nil {
+		panic(err)
+	}
+
 	// Exchange: peril_topic
 	// Queue Name: E.g. army_moves.A, army_moves.B
 	// Routing Key: army_moves.*
@@ -100,7 +111,7 @@ func main() {
 		routing.ExchangePerilTopic,
 		fmt.Sprintf("%s.*", routing.ArmyMovesPrefix),
 		pubsub.QueueTypeTransient,
-		handlerMove(state),
+		handlerMove(state, mqch),
 	); err != nil {
 		panic(err)
 	}
@@ -138,27 +149,69 @@ func main() {
 	slog.Info("shutting down")
 }
 
-func handlerPause(state *gamelogic.GameState) func(routing.PlayingState) {
-	return func(s routing.PlayingState) {
+func handlerPause(state *gamelogic.GameState) func(routing.PlayingState) pubsub.AckType {
+	return func(s routing.PlayingState) pubsub.AckType {
 		state.HandlePause(s)
-		fmt.Println("> ")
+		fmt.Print("> ")
+
+		return pubsub.Ack
 	}
 }
 
-func handlerMove(state *gamelogic.GameState) func(gamelogic.ArmyMove) {
-	return func(m gamelogic.ArmyMove) {
-		state.HandleMove(m)
-		fmt.Println("> ")
+func handlerWar(state *gamelogic.GameState) func(gamelogic.RecognitionOfWar) pubsub.AckType {
+	return func(rw gamelogic.RecognitionOfWar) pubsub.AckType {
+		defer fmt.Print("> ")
+
+		outcome, _, _ := state.HandleWar(rw)
+		switch outcome {
+		case gamelogic.WarOutcomeNotInvolved:
+			return pubsub.NackRequeue
+		case gamelogic.WarOutcomeOpponentWon, gamelogic.WarOutcomeYouWon, gamelogic.WarOutcomeDraw:
+			return pubsub.Ack
+		case gamelogic.WarOutcomeNoUnits:
+			return pubsub.NackDiscard
+		default:
+			return pubsub.NackDiscard
+		}
 	}
 }
 
-func publishTopic(ch *amqp.Channel, key string, val any) {
-	if err := pubsub.PublishJSON(
+func handlerMove(state *gamelogic.GameState, ch *amqp.Channel) func(gamelogic.ArmyMove) pubsub.AckType {
+	return func(m gamelogic.ArmyMove) pubsub.AckType {
+		outcome := state.HandleMove(m)
+		fmt.Print("> ")
+
+		switch outcome {
+		case gamelogic.MoveOutComeSafe:
+			return pubsub.Ack
+
+		case gamelogic.MoveOutcomeMakeWar:
+			key := fmt.Sprintf("%s.%s", routing.WarRecognitionsPrefix, m.Player.Username)
+			val := gamelogic.RecognitionOfWar{
+				Attacker: m.Player,
+				Defender: state.GetPlayerSnap(),
+			}
+
+			err := publishTopic(ch, key, val)
+			if err != nil {
+				return pubsub.NackRequeue
+			}
+
+			return pubsub.Ack
+
+		default:
+			// I feel like I would typically also Ack this since it's a business logic thing
+			// and not a failure per se ?
+			return pubsub.NackDiscard
+		}
+	}
+}
+
+func publishTopic(ch *amqp.Channel, key string, val any) error {
+	return pubsub.PublishJSON(
 		ch,
 		routing.ExchangePerilTopic,
 		key,
 		val,
-	); err != nil {
-		panic(err)
-	}
+	)
 }
