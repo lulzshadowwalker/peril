@@ -15,8 +15,9 @@ import (
 )
 
 type Args struct {
-	State *gamelogic.GameState
-	Words []string
+	State    *gamelogic.GameState
+	Words    []string
+	Username string
 }
 
 type Handler func(ch *amqp.Channel, args Args)
@@ -30,10 +31,14 @@ var commands map[string]Handler = map[string]Handler{
 	},
 
 	"move": func(ch *amqp.Channel, args Args) {
-		if _, err := args.State.CommandMove(args.Words); err != nil {
+		move, err := args.State.CommandMove(args.Words)
+		if err != nil {
 			slog.Error("failed to move", "err", err, "words", args.Words)
 			return
 		}
+
+		key := fmt.Sprintf("%s.%s", routing.ArmyMovesPrefix, args.Username)
+		publishTopic(ch, key, move)
 	},
 
 	"status": func(ch *amqp.Channel, args Args) {
@@ -73,15 +78,32 @@ func main() {
 		panic(err)
 	}
 
-	pubsub.DeclareAndBind(
-		mqch,
+	state := gamelogic.NewGameState(username)
+
+	if err := pubsub.SubscribeJSON(
+		conn,
 		fmt.Sprintf("%s.%s", routing.PauseKey, username),
 		routing.ExchangePerilDirect,
 		routing.PauseKey,
 		pubsub.QueueTypeTransient,
-	)
+		handlerPause(state),
+	); err != nil {
+		panic(err)
+	}
 
-	state := gamelogic.NewGameState(username)
+	// Exchange: peril_topic
+	// Queue Name: E.g. army_moves.A, army_moves.B
+	// Routing Key: army_moves.*
+	if err := pubsub.SubscribeJSON(
+		conn,
+		fmt.Sprintf("%s.%s", routing.ArmyMovesPrefix, username),
+		routing.ExchangePerilTopic,
+		fmt.Sprintf("%s.*", routing.ArmyMovesPrefix),
+		pubsub.QueueTypeTransient,
+		handlerMove(state),
+	); err != nil {
+		panic(err)
+	}
 
 	for {
 		words := gamelogic.GetInput()
@@ -97,8 +119,9 @@ func main() {
 
 		if fn, ok := commands[cmd]; ok {
 			args := Args{
-				State: state,
-				Words: words,
+				State:    state,
+				Words:    words,
+				Username: username,
 			}
 			fn(mqch, args)
 			continue
@@ -113,4 +136,29 @@ func main() {
 	<-ch
 
 	slog.Info("shutting down")
+}
+
+func handlerPause(state *gamelogic.GameState) func(routing.PlayingState) {
+	return func(s routing.PlayingState) {
+		state.HandlePause(s)
+		fmt.Println("> ")
+	}
+}
+
+func handlerMove(state *gamelogic.GameState) func(gamelogic.ArmyMove) {
+	return func(m gamelogic.ArmyMove) {
+		state.HandleMove(m)
+		fmt.Println("> ")
+	}
+}
+
+func publishTopic(ch *amqp.Channel, key string, val any) {
+	if err := pubsub.PublishJSON(
+		ch,
+		routing.ExchangePerilTopic,
+		key,
+		val,
+	); err != nil {
+		panic(err)
+	}
 }

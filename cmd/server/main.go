@@ -19,13 +19,13 @@ type Handler func(ch *amqp.Channel)
 var commands map[string]Handler = map[string]Handler{
 	"pause": func(ch *amqp.Channel) {
 		fmt.Println("sending a pause message")
-		publish(ch, routing.PauseKey, routing.PlayingState{IsPaused: true})
+		publishDirect(ch, routing.PauseKey, routing.PlayingState{IsPaused: true})
 	},
 
 	"resume": func(ch *amqp.Channel) {
 
 		fmt.Println("sending a resume message")
-		publish(ch, routing.PauseKey, routing.PlayingState{IsPaused: false})
+		publishDirect(ch, routing.PauseKey, routing.PlayingState{IsPaused: false})
 	},
 
 	"quit": func(ch *amqp.Channel) {
@@ -49,6 +49,13 @@ func main() {
 	mqch, err := conn.Channel()
 	if err != nil {
 		slog.Error("failed to create channel", "err", err)
+		panic(err)
+	}
+
+	// Durable queue i.e. survives server restarts + in our application auto-delete false and exclusive false
+	_, err = pubsub.DeclareAndBind(mqch, "game_logs", routing.ExchangePerilTopic, routing.GameLogSlug, pubsub.QueueTypeDurable)
+	if err != nil {
+		slog.Error("failed to declare and bind queue", "queue", "game_logs")
 		panic(err)
 	}
 
@@ -79,7 +86,7 @@ func main() {
 	slog.Info("shutting down")
 }
 
-func publish(ch *amqp.Channel, key string, val any) {
+func publishDirect(ch *amqp.Channel, key string, val any) {
 	if err := pubsub.PublishJSON(
 		ch,
 		routing.ExchangePerilDirect,
@@ -88,5 +95,4 @@ func publish(ch *amqp.Channel, key string, val any) {
 	); err != nil {
 		panic(err)
 	}
-
 }

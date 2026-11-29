@@ -1,4 +1,5 @@
 package pubsub
+
 import (
 	"context"
 	"encoding/json"
@@ -63,4 +64,66 @@ func DeclareAndBind(ch *amqp.Channel, name, exchange, key string, t QueueType) (
 	}
 
 	return q, nil
+}
+
+// I don't like the fact it also declares a queue and binds it to an exchange
+// why the hell are we acception *amqp.Connection instead of *amqp.Channel ..
+func SubscribeJSON[T any](
+	conn *amqp.Connection,
+	name string,
+	exchange string,
+	key string,
+	t QueueType,
+	handler func(T),
+) error {
+	ch, err := conn.Channel()
+	if err != nil {
+		return err
+	}
+
+	if _, err := DeclareAndBind(ch, name, exchange, key, t); err != nil {
+		_ = ch.Close()
+		return err
+	}
+
+	deliveries, err := ch.Consume(
+		name,
+		"",    // auto-generated
+		false, //
+		false, //
+		false, //
+		false, //
+		nil,   //
+	)
+	if err != nil {
+		_ = ch.Close()
+		return err
+	}
+
+	go func() {
+		for delivery := range deliveries {
+			var payload T
+			if err := json.Unmarshal(delivery.Body, &payload); err != nil {
+				slog.Error("failed to decode message",
+					"queue", name,
+					"err", err,
+				)
+
+				if err := delivery.Nack(false, false); err != nil {
+					slog.Error("failed to nack message", "queue", name, "err", err)
+				}
+				continue
+			}
+
+			handler(payload)
+
+			if err := delivery.Ack(false); err != nil {
+				slog.Error("failed to ack message", "queue", name, "err", err)
+			}
+		}
+
+		slog.Info("consumer stopped", "queue", name)
+	}()
+
+	return nil
 }
