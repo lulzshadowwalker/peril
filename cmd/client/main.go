@@ -5,8 +5,10 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/bootdotdev/learn-pub-sub-starter/internal/gamelogic"
 	"github.com/bootdotdev/learn-pub-sub-starter/internal/pubsub"
@@ -50,7 +52,26 @@ var commands map[string]Handler = map[string]Handler{
 	},
 
 	"spam": func(ch *amqp.Channel, args Args) {
-		fmt.Println("Spamming not allowed yet!")
+		if len(args.Words) != 2 {
+			fmt.Println("Usage: spam <count>")
+			return
+		}
+
+		n, err := strconv.Atoi(args.Words[1])
+		if err != nil || n < 0 {
+			fmt.Println("<count> must be a positive integer")
+			return
+		}
+
+		for range n {
+			log := routing.GameLog{
+				Username: args.Words[1],
+				CurrentTime: time.Now().UTC(),
+				Message: gamelogic.GetMaliciousLog(),
+			}
+
+			publishGameLog(ch, log)
+		}
 	},
 }
 
@@ -97,7 +118,7 @@ func main() {
 		routing.ExchangePerilTopic,
 		fmt.Sprintf("%s.%s", routing.WarRecognitionsPrefix, username),
 		pubsub.QueueTypeDurable,
-		handlerWar(state),
+		handlerWar(state, mqch),
 	); err != nil {
 		panic(err)
 	}
@@ -158,22 +179,51 @@ func handlerPause(state *gamelogic.GameState) func(routing.PlayingState) pubsub.
 	}
 }
 
-func handlerWar(state *gamelogic.GameState) func(gamelogic.RecognitionOfWar) pubsub.AckType {
+func handlerWar(state *gamelogic.GameState, ch *amqp.Channel) func(gamelogic.RecognitionOfWar) pubsub.AckType {
 	return func(rw gamelogic.RecognitionOfWar) pubsub.AckType {
 		defer fmt.Print("> ")
 
-		outcome, _, _ := state.HandleWar(rw)
+		outcome, winner, loser := state.HandleWar(rw)
+		var message string
+		ack := pubsub.NackDiscard
 		switch outcome {
 		case gamelogic.WarOutcomeNotInvolved:
-			return pubsub.NackRequeue
-		case gamelogic.WarOutcomeOpponentWon, gamelogic.WarOutcomeYouWon, gamelogic.WarOutcomeDraw:
-			return pubsub.Ack
+			ack = pubsub.NackRequeue
+		case gamelogic.WarOutcomeOpponentWon, gamelogic.WarOutcomeYouWon:
+			message = fmt.Sprintf("%s won a war against %s", winner, loser)
+			ack = pubsub.Ack
+		case gamelogic.WarOutcomeDraw:
+			message = fmt.Sprintf("A war between %s and %s resulted in a draw", winner, loser)
+			ack = pubsub.Ack
 		case gamelogic.WarOutcomeNoUnits:
-			return pubsub.NackDiscard
-		default:
-			return pubsub.NackDiscard
+			ack = pubsub.NackDiscard
 		}
+
+		if message == "" {
+			return ack
+		}
+
+		gamelog := routing.GameLog{
+			CurrentTime: time.Now().UTC(),
+			Username:    state.GetUsername(),
+			Message:     message,
+		}
+		// hmm I don't like this
+		if err := publishGameLog(ch, gamelog); err != nil {
+			return pubsub.NackRequeue
+		}
+
+		return ack
 	}
+}
+
+func publishGameLog(ch *amqp.Channel, gamelog routing.GameLog) error {
+	return pubsub.PublishGob(
+		ch,
+		routing.ExchangePerilTopic,
+		fmt.Sprintf("%s.%s", routing.GameLogSlug, gamelog.Username),
+		gamelog,
+	)
 }
 
 func handlerMove(state *gamelogic.GameState, ch *amqp.Channel) func(gamelogic.ArmyMove) pubsub.AckType {

@@ -1,7 +1,9 @@
 package pubsub
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"log/slog"
 
@@ -23,6 +25,33 @@ func PublishJSON[T any](ch *amqp.Channel, exchange, key string, val T) error {
 		slog.Error("failed to publish message", "err", err, "exchange", exchange, "key", key, "val", val)
 	} else {
 		slog.Debug("published message", "exchange", exchange, "key", key, "val", val)
+	}
+
+	return err
+}
+
+func PublishGob[T any](ch *amqp.Channel, exchange, key string, val T) error {
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(val); err != nil {
+		return err
+	}
+
+	err := ch.PublishWithContext(
+		context.Background(),
+		exchange,
+		key,
+		false,
+		false,
+		amqp.Publishing{
+			ContentType: "application/gob",
+			Body:        buf.Bytes(),
+		},
+	)
+
+	if err != nil {
+		slog.Error("failed to publish gob message", "err", err, "exchange", exchange, "key", key, "val", val)
+	} else {
+		slog.Debug("published gob message", "exchange", exchange, "key", key, "val", val)
 	}
 
 	return err
@@ -105,6 +134,10 @@ func SubscribeJSON[T any](
 		return err
 	}
 
+	if err := ch.Qos(10, 0, false); err != nil {
+		return err
+	}
+
 	deliveries, err := ch.Consume(
 		name,
 		"",    // auto-generated
@@ -123,6 +156,93 @@ func SubscribeJSON[T any](
 		for delivery := range deliveries {
 			var payload T
 			if err := json.Unmarshal(delivery.Body, &payload); err != nil {
+				slog.Error("failed to decode message",
+					"queue", name,
+					"err", err,
+				)
+
+				if err := delivery.Nack(false, false); err != nil {
+					slog.Error("failed to nack message", "queue", name, "err", err)
+				}
+				continue
+			}
+
+			ackType := handler(payload)
+			switch ackType {
+			case Ack:
+				if err := delivery.Ack(false); err != nil {
+					slog.Error("failed to ack message", "queue", name, "err", err)
+					break
+				}
+
+				slog.Debug("ack message", "queue", name)
+			case NackRequeue:
+				if err := delivery.Nack(false, true); err != nil {
+					slog.Error("failed to nack message", "queue", name, "requeue", true, "err", err)
+					break
+				}
+
+				slog.Debug("nack message", "queue", name, "requeue", true)
+			case NackDiscard:
+				if err := delivery.Nack(false, false); err != nil {
+					slog.Error("failed to nack message", "queue", name, "requeue", false)
+					break
+				}
+
+				slog.Debug("nack message", "queue", name, "requeue", false)
+			default:
+				slog.Error("urecognized ack type", "ack_type", ackType)
+			}
+
+		}
+
+		slog.Info("consumer stopped", "queue", name)
+	}()
+
+	return nil
+}
+
+func SubscribeGob[T any](
+	conn *amqp.Connection,
+	name string,
+	exchange string,
+	key string,
+	t QueueType,
+	handler func(T) AckType,
+) error {
+	ch, err := conn.Channel()
+	if err != nil {
+		return err
+	}
+
+	if _, err := DeclareAndBind(ch, name, exchange, key, t); err != nil {
+		_ = ch.Close()
+		return err
+	}
+
+	if err := ch.Qos(10, 0, false); err != nil {
+		return err
+	}
+
+	deliveries, err := ch.Consume(
+		name,
+		"",    // auto-generated
+		false, //
+		false, //
+		false, //
+		false, //
+		nil,   //
+	)
+	if err != nil {
+		_ = ch.Close()
+		return err
+	}
+
+	go func() {
+		for delivery := range deliveries {
+			var payload T
+			decoder := gob.NewDecoder(bytes.NewReader(delivery.Body))
+			if err := decoder.Decode(&payload); err != nil {
 				slog.Error("failed to decode message",
 					"queue", name,
 					"err", err,

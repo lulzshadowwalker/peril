@@ -53,9 +53,16 @@ func main() {
 	}
 
 	// Durable queue i.e. survives server restarts + in our application auto-delete false and exclusive false
-	_, err = pubsub.DeclareAndBind(mqch, "game_logs", routing.ExchangePerilTopic, routing.GameLogSlug, pubsub.QueueTypeDurable)
+	err = pubsub.SubscribeGob(
+		conn,
+		"game_logs",
+		routing.ExchangePerilTopic,
+		fmt.Sprintf("%s.*", routing.GameLogSlug),
+		pubsub.QueueTypeDurable,
+		handleLogs(),
+	)
 	if err != nil {
-		slog.Error("failed to declare and bind queue", "queue", "game_logs")
+		slog.Error("failed to subscribe to queue", "queue", "game_logs")
 		panic(err)
 	}
 
@@ -94,5 +101,17 @@ func publishDirect(ch *amqp.Channel, key string, val any) {
 		val,
 	); err != nil {
 		panic(err)
+	}
+}
+
+func handleLogs() func(routing.GameLog) pubsub.AckType {
+	return func(log routing.GameLog) pubsub.AckType {
+		defer fmt.Print("> ")
+		if err := gamelogic.WriteLog(log); err != nil {
+			slog.Error("failed to write log", "err", err)
+			return pubsub.NackDiscard
+		}
+
+		return pubsub.Ack
 	}
 }
